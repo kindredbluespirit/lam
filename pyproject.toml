@@ -4,7 +4,9 @@ version = "0.1.0"
 description = "Lobotomized Action Models"
 readme = "README.md"
 requires-python = ">=3.13"
-dependencies = []
+dependencies = [
+    "lerobot[smolvla]>=0.7.1",
+]
 
 [project.scripts]
 lam = "lam:main"
