@@ -1,205 +1,145 @@
-# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Base class for lam RL algorithms.
+
+Reuses LeRobot's ``RLAlgorithm`` / ``RLAlgorithmConfig`` / ``TrainingStats``
+contract so checkpoints and config serialization follow the same conventions
+as the rest of lerobot, while staying independent of lerobot's SAC-specific
+factory.
+"""
 
 from __future__ import annotations
 
 import abc
-import builtins
-import os
 from collections.abc import Iterator
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, TypeVar
+from typing import Any
 
 import torch
-from huggingface_hub import hf_hub_download
-from huggingface_hub.constants import SAFETENSORS_SINGLE_FILE
-from huggingface_hub.errors import HfHubHTTPError
-from safetensors.torch import load_file as load_safetensors, save_file as save_safetensors
-from torch.optim import Optimizer
+from torch import Tensor, nn
 
 from lerobot.lerobot_types import BatchType
-from lerobot.utils.hub import HubMixin
+from lerobot.rl.algorithms.base import RLAlgorithm
+from lerobot.rl.algorithms.configs import TrainingStats
 
-from .configs import RLAlgorithmConfig, TrainingStats
-
-if TYPE_CHECKING:
-    from torch import nn
-
-    from ..data_sources.data_mixer import DataMixer
-
-T = TypeVar("T", bound="RLAlgorithm")
+from .configs import LamAlgorithmConfig
 
 
-class RLAlgorithm(HubMixin, abc.ABC):
-    """Base for all RL algorithms."""
+class LamRLAlgorithm(RLAlgorithm, abc.ABC):
+    """Shared optimizer/checkpoint plumbing for lam algorithms."""
 
-    config_class: type[RLAlgorithmConfig]
-    name: str
-    config: RLAlgorithmConfig
+    config_class: type[LamAlgorithmConfig] = LamAlgorithmConfig
 
-    @abc.abstractmethod
-    def update(self, batch_iterator: Iterator[BatchType]) -> TrainingStats:
-        """One complete training step.
-
-        The algorithm calls ``next(batch_iterator)`` as many times as it
-        needs (e.g. ``utd_ratio`` times for SAC) to obtain fresh batches.
-        The iterator is owned by the trainer; the algorithm just consumes
-        from it.
-        """
-        raise NotImplementedError
-
-    def configure_data_iterator(
+    def __init__(
         self,
-        data_mixer: DataMixer,
-        batch_size: int,
+        policy: nn.Module,
+        config: LamAlgorithmConfig,
         *,
-        async_prefetch: bool = True,
-        queue_size: int = 2,
-    ) -> Iterator[BatchType]:
-        """Create the data iterator this algorithm needs.
+        extra_modules: dict[str, nn.Module] | None = None,
+    ) -> None:
+        self.policy = policy
+        self.config = config
+        self.extra_modules: dict[str, nn.Module] = extra_modules or {}
+        self._optimizers: dict[str, torch.optim.Optimizer] = {}
 
-        The default implementation uses the standard ``data_mixer.get_iterator()``.
-        Algorithms that need specialised sampling should override this method.
-        """
-        return data_mixer.get_iterator(
-            batch_size=batch_size,
-            async_prefetch=async_prefetch,
-            queue_size=queue_size,
-        )
+    def _parameters(self) -> list[nn.Parameter]:
+        params: list[nn.Parameter] = []
 
-    @abc.abstractmethod
-    def make_optimizers_and_scheduler(self) -> dict[str, Optimizer]:
-        """Build and return the optimizers used during training.
+        def add(value: Any) -> None:
+            if isinstance(value, nn.Parameter):
+                if value.requires_grad:
+                    params.append(value)
+            elif isinstance(value, Tensor):
+                return
+            elif isinstance(value, dict):
+                for item in value.values():
+                    add(item)
+            elif isinstance(value, nn.Module):
+                for item in value.parameters():
+                    add(item)
+            elif isinstance(value, torch.optim.Optimizer):
+                return
+            elif isinstance(value, (str, bytes)):
+                return
+            else:
+                try:
+                    for item in value:
+                        add(item)
+                except TypeError:
+                    return
 
-        Called once on the learner side after construction.
-        """
-        raise NotImplementedError
+        try:
+            add(self.policy.get_optim_params())
+        except AttributeError:
+            add(self.policy.parameters())
+        for module in self.extra_modules.values():
+            add(module.parameters())
+        # De-duplicate while preserving order.
+        return list(dict.fromkeys(params))
 
-    def get_optimizers(self) -> dict[str, Optimizer]:
-        """Return optimizers for checkpointing / external scheduling."""
-        return {}
+    def make_optimizers_and_scheduler(self) -> dict[str, torch.optim.Optimizer]:
+        if not self._optimizers:
+            self._optimizers["actor"] = torch.optim.AdamW(
+                self._parameters(),
+                lr=self.config.learning_rate,
+                weight_decay=self.config.weight_decay,
+            )
+        return self._optimizers
 
-    @property
-    def optimization_step(self) -> int:
-        """Current learner optimization step.
+    def get_optimizers(self) -> dict[str, torch.optim.Optimizer]:
+        return self._optimizers
 
-        Part of the stable contract for checkpoint/resume. Algorithms can
-        either use this default storage or override for custom behavior.
-        """
-        return getattr(self, "_optimization_step", 0)
+    def _optimizer(self) -> torch.optim.Optimizer:
+        if not self._optimizers:
+            self.make_optimizers_and_scheduler()
+        return next(iter(self._optimizers.values()))
 
-    @optimization_step.setter
-    def optimization_step(self, value: int) -> None:
-        self._optimization_step = int(value)
+    def _optimize(self, loss: Tensor) -> float:
+        optimizer = self._optimizer()
+        optimizer.zero_grad(set_to_none=True)
+        loss.backward()
+        params = [p for group in optimizer.param_groups for p in group["params"]]
+        grad_norm = torch.nn.utils.clip_grad_norm_(params, self.config.max_grad_norm)
+        optimizer.step()
+        self.optimization_step += 1
+        return float(grad_norm)
 
     def get_weights(self) -> dict[str, Any]:
-        """Policy state-dict to push to actors."""
-        return {}
+        return {key: value.detach().cpu() for key, value in self.policy.state_dict().items()}
 
-    @abc.abstractmethod
     def load_weights(self, weights: dict[str, Any], device: str | torch.device = "cpu") -> None:
-        """Load policy state-dict received from the learner."""
-        raise NotImplementedError
+        if not weights:
+            return
+        self.policy.load_state_dict({key: value.to(device) for key, value in weights.items()}, strict=False)
 
-    @abc.abstractmethod
     def state_dict(self) -> dict[str, torch.Tensor]:
-        """Algorithm-owned trainable tensors.
+        tensors: dict[str, torch.Tensor] = {}
+        for module_name, module in self.extra_modules.items():
+            for key, value in module.state_dict().items():
+                tensors[f"{module_name}.{key}"] = value.detach().cpu().contiguous()
+        return tensors
 
-        Must return a flat tensor mapping for everything the algorithm owns
-        that is not part of the policy (e.g. critic ensembles, target networks,
-        temperature parameters). Algorithms with no training-only tensors
-        should explicitly return an empty dict.
-        """
-        raise NotImplementedError
-
-    @abc.abstractmethod
     def load_state_dict(
         self,
         state_dict: dict[str, torch.Tensor],
         device: str | torch.device = "cpu",
     ) -> None:
-        """In-place load of algorithm-owned tensors.
+        if not state_dict:
+            return
+        module_state: dict[str, dict[str, Tensor]] = {name: {} for name in self.extra_modules}
+        for key, value in state_dict.items():
+            if "." not in key:
+                raise KeyError(f"Unexpected algorithm state key without module prefix: {key!r}")
+            module_name, param_name = key.split(".", 1)
+            if module_name not in module_state:
+                raise KeyError(f"Unknown module {module_name!r} in algorithm state.")
+            module_state[module_name][param_name] = value.to(device)
+        for module_name, tensors in module_state.items():
+            self.extra_modules[module_name].load_state_dict(tensors, strict=False)
 
-        Implementations MUST keep the identity of any ``nn.Parameter`` that an
-        optimizer references (e.g. SAC's ``log_alpha``) by using ``.copy_()``
-        rather than rebinding the attribute.
-        """
+    @abc.abstractmethod
+    def update(self, batch_iterator: Iterator[BatchType]) -> TrainingStats:
         raise NotImplementedError
 
-    def _save_pretrained(self, save_directory: Path) -> None:
-        """Persist the algorithm's tensors and config to ``save_directory``.
-
-        Writes ``model.safetensors`` (algorithm tensors via :meth:`state_dict`)
-        and ``config.json`` (via :meth:`RLAlgorithmConfig.save_pretrained`).
-        """
-        tensors = {k: v.detach().cpu().contiguous() for k, v in self.state_dict().items()}
-        save_safetensors(tensors, str(save_directory / SAFETENSORS_SINGLE_FILE))
-        self.config._save_pretrained(save_directory)
-
-    @classmethod
-    def from_pretrained(
-        cls: builtins.type[T],
-        pretrained_name_or_path: str | Path,
-        *,
-        policy: nn.Module,
-        config: RLAlgorithmConfig | None = None,
-        force_download: bool = False,
-        resume_download: bool | None = None,
-        proxies: dict | None = None,
-        token: str | bool | None = None,
-        cache_dir: str | Path | None = None,
-        local_files_only: bool = False,
-        revision: str | None = None,
-        device: str | torch.device = "cpu",
-        **algo_kwargs: Any,
-    ) -> T:
-        """Build an algorithm and load its weights from ``pretrained_name_or_path``."""
-        if config is None:
-            config = cls.config_class.from_pretrained(
-                pretrained_name_or_path,
-                force_download=force_download,
-                resume_download=resume_download,
-                proxies=proxies,
-                token=token,
-                cache_dir=cache_dir,
-                local_files_only=local_files_only,
-                revision=revision,
-            )
-        if hasattr(config, "policy_config"):
-            config.policy_config = policy.config
-
-        instance = cls(policy=policy, config=config, **algo_kwargs)
-
-        model_id = str(pretrained_name_or_path)
-        if os.path.isdir(model_id):
-            model_file = os.path.join(model_id, SAFETENSORS_SINGLE_FILE)
-        else:
-            try:
-                model_file = hf_hub_download(
-                    repo_id=model_id,
-                    filename=SAFETENSORS_SINGLE_FILE,
-                    revision=revision,
-                    cache_dir=cache_dir,
-                    force_download=force_download,
-                    token=token,
-                    local_files_only=local_files_only,
-                )
-            except HfHubHTTPError as e:
-                raise FileNotFoundError(
-                    f"{SAFETENSORS_SINGLE_FILE} not found on the HuggingFace Hub in {model_id}"
-                ) from e
-
-        tensors = load_safetensors(model_file)
-        instance.load_state_dict(tensors, device=device)
-        return instance
+    @staticmethod
+    def _accumulate(stats_list: list[dict[str, float]]) -> dict[str, float]:
+        if not stats_list:
+            return {}
+        return {key: sum(item[key] for item in stats_list) / len(stats_list) for key in stats_list[0]}

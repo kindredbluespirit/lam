@@ -1,101 +1,91 @@
-# Copyright 2026 The HuggingFace Inc. team. All rights reserved.
-#
-# Licensed under the Apache License, Version 2.0 (the "License");
-# you may not use this file except in compliance with the License.
-# You may obtain a copy of the License at
-#
-#     http://www.apache.org/licenses/LICENSE-2.0
-#
-# Unless required by applicable law or agreed to in writing, software
-# distributed under the License is distributed on an "AS IS" BASIS,
-# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
-# See the License for the specific language governing permissions and
-# limitations under the License.
+"""Generic on-policy training loop for lam RL algorithms.
+
+The caller supplies a ``rollout_fn(policy) -> batch`` that collects a batched
+rollout (dict of tensors with leading batch dimension) from the environment
+using the current policy. This trainer handles minibatching and multiple
+update epochs; algorithm-specific math stays in the algorithm.
+"""
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from typing import Any
 
-from lerobot.lerobot_types import BatchType
+import torch
 
-from .algorithms.base import RLAlgorithm
-from .algorithms.configs import TrainingStats
-from .data_sources.data_mixer import DataMixer
+from lerobot.rl.algorithms.configs import TrainingStats
+
+from .algorithms.base import LamRLAlgorithm
+from .batch import batch_size, to_device
 
 
-class RLTrainer:
-    """Unified training step orchestrator.
-
-    Holds the algorithm, a DataMixer, and an optional preprocessor.
-    """
-
+class OnPolicyTrainer:
     def __init__(
         self,
-        algorithm: RLAlgorithm,
-        data_mixer: DataMixer,
-        batch_size: int,
+        algorithm: LamRLAlgorithm,
+        rollout_fn: Callable[[Any], dict[str, Any]],
         *,
-        preprocessor: Any | None = None,
-    ):
+        epochs: int = 1,
+        minibatch_size: int | None = None,
+        shuffle: bool = True,
+        device: str | torch.device | None = None,
+        generator: torch.Generator | None = None,
+    ) -> None:
         self.algorithm = algorithm
-        self.data_mixer = data_mixer
-        self.batch_size = batch_size
-        self._preprocessor = preprocessor
+        self.rollout_fn = rollout_fn
+        self.epochs = epochs
+        self.minibatch_size = minibatch_size
+        self.shuffle = shuffle
+        self.device = device
+        self.generator = generator
 
-        self._iterator: Iterator[BatchType] | None = None
+    def _minibatches(self, batch: dict[str, Any]) -> Iterator[dict[str, Any]]:
+        total = batch_size(batch)
+        if self.shuffle:
+            if self.generator is not None:
+                order = torch.randperm(total, generator=self.generator).tolist()
+            else:
+                order = torch.randperm(total).tolist()
+        else:
+            order = list(range(total))
+        size = self.minibatch_size or total
+        if size <= 0:
+            raise ValueError("minibatch_size must be positive.")
+        for start in range(0, total, size):
+            idx = order[start : start + size]
+            yield _gather_batch(batch, idx)
 
-        self.algorithm.make_optimizers_and_scheduler()
-
-    def _build_data_iterator(self) -> Iterator[BatchType]:
-        """Create a fresh algorithm-configured iterator (optionally preprocessed)."""
-        raw = self.algorithm.configure_data_iterator(
-            data_mixer=self.data_mixer,
-            batch_size=self.batch_size,
-        )
-        if self._preprocessor is not None:
-            return _PreprocessedIterator(raw, self._preprocessor)
-        return raw
-
-    def reset_data_iterator(self) -> None:
-        """Discard the current iterator so it will be rebuilt lazily next step."""
-        self._iterator = None
-
-    def set_data_mixer(self, data_mixer: DataMixer, *, reset: bool = True) -> None:
-        """Swap the active data mixer, optionally resetting the iterator."""
-        self.data_mixer = data_mixer
-        if reset:
-            self.reset_data_iterator()
-
-    def training_step(self) -> TrainingStats:
-        """Run one training step (algorithm-agnostic)."""
-        if self._iterator is None:
-            self._iterator = self._build_data_iterator()
-        return self.algorithm.update(self._iterator)
-
-
-def preprocess_rl_batch(preprocessor: Any, batch: BatchType) -> BatchType:
-    """Apply policy preprocessing to RL observations only."""
-    observations = batch["state"]
-    next_observations = batch["next_state"]
-    batch["state"] = preprocessor.process_observation(observations)
-    batch["next_state"] = preprocessor.process_observation(next_observations)
-
-    return batch
+    def train_step(self) -> TrainingStats:
+        batch = self.rollout_fn(self.algorithm.policy)
+        if not isinstance(batch, dict):
+            raise TypeError("rollout_fn must return a dict of batched tensors.")
+        if self.device is not None:
+            batch = to_device(batch, self.device)
+        stats: list[TrainingStats] = []
+        for _ in range(self.epochs):
+            stats.append(self.algorithm.update(self._minibatches(batch)))
+        losses: dict[str, float] = {}
+        grads: dict[str, float] = {}
+        extra: dict[str, float] = {}
+        for key in {k for item in stats for k in item.losses}:
+            losses[key] = sum(item.losses.get(key, 0.0) for item in stats) / len(stats)
+        for key in {k for item in stats for k in item.grad_norms}:
+            grads[key] = sum(item.grad_norms.get(key, 0.0) for item in stats) / len(stats)
+        for key in {k for item in stats for k in item.extra}:
+            extra[key] = sum(item.extra.get(key, 0.0) for item in stats) / len(stats)
+        return TrainingStats(losses=losses, grad_norms=grads, extra=extra)
 
 
-class _PreprocessedIterator:
-    """Iterator wrapper that preprocesses each sampled RL batch."""
-
-    __slots__ = ("_raw", "_preprocessor")
-
-    def __init__(self, raw_iterator: Iterator[BatchType], preprocessor: Any) -> None:
-        self._raw = raw_iterator
-        self._preprocessor = preprocessor
-
-    def __iter__(self) -> _PreprocessedIterator:
-        return self
-
-    def __next__(self) -> BatchType:
-        batch = next(self._raw)
-        return preprocess_rl_batch(self._preprocessor, batch)
+def _gather_batch(batch: dict[str, Any], indices: list[int]) -> dict[str, Any]:
+    gathered: dict[str, Any] = {}
+    for key, value in batch.items():
+        if isinstance(value, torch.Tensor):
+            idx = torch.tensor(indices, device=value.device, dtype=torch.long)
+            gathered[key] = value.index_select(0, idx)
+        elif isinstance(value, dict):
+            gathered[key] = _gather_batch(value, indices)
+        elif isinstance(value, list):
+            gathered[key] = [value[i] for i in indices]
+        else:
+            gathered[key] = value
+    return gathered

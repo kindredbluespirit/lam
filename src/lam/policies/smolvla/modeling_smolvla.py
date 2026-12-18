@@ -65,22 +65,22 @@ from lerobot.utils.constants import ACTION, OBS_LANGUAGE_ATTENTION_MASK, OBS_LAN
 from lerobot.utils.feature_spec import FeatureSpec
 from lerobot.utils.import_utils import require_package
 
-from ..common.flow_matching import (
+from lerobot.policies.common.flow_matching import (
     FlowConvention,
     euler_integrate,
     make_flow_matching_inputs,
     sample_noise,
     sample_time_beta,
 )
-from ..common.vla_utils import (
+from lerobot.policies.common.vla_utils import (
     create_sinusoidal_pos_embedding,
     make_att_2d_masks,
     pad_vector,
     resize_with_pad,
 )
-from ..pretrained import PreTrainedPolicy, RTCActionSelectKwargs
-from ..rtc.modeling_rtc import RTCProcessor
-from ..utils import (
+from lerobot.policies.pretrained import PreTrainedPolicy, RTCActionSelectKwargs
+from lerobot.policies.rtc.modeling_rtc import RTCProcessor
+from lerobot.policies.utils import (
     populate_queues,
 )
 from .configuration_smolvla import SmolVLAConfig
@@ -283,6 +283,22 @@ class SmolVLAPolicy(PreTrainedPolicy):
             self._queues[ACTION].extend(actions.transpose(0, 1)[: self.config.n_action_steps])
 
         return self._queues[ACTION].popleft()
+
+    def action_log_prob(self, batch: dict[str, Tensor]) -> Tensor:
+        """Per-sample log probability of ``batch[ACTION]`` under this policy.
+
+        Required by the on-policy RL algorithms in ``lam.rl`` (PPO/GRPO).
+        SmolVLA is a continuous flow-matching policy, so there is no
+        categorical log-probability out of the box. Implement the likelihood
+        definition you train with here (e.g. an ODE/flow-based log-density
+        estimate, a Gaussian approximation around the sampled chunk, or a
+        tokenized action head) and return a tensor with leading batch
+        dimension.
+        """
+        raise NotImplementedError(
+            "Implement SmolVLAPolicy.action_log_prob(batch) with the flow-matching "
+            "action likelihood used by your RL algorithm (PPO/GRPO)."
+        )
 
     def _check_get_actions_condition(self) -> bool:
         return len(self._queues[ACTION]) == 0

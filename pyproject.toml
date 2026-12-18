@@ -5,7 +5,7 @@ description = "Lobotomized Action Models"
 readme = "README.md"
 requires-python = ">=3.13"
 dependencies = [
-    "lerobot[smolvla]>=0.7.1",
+    "lerobot[smolvla,dataset]>=0.7.1",
 ]
 
 [project.scripts]
