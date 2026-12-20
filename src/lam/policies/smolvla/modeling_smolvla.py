@@ -52,6 +52,7 @@ policy = SmolVLAPolicy.from_pretrained("lerobot/smolvla_base")
 
 """
 
+import copy
 import math
 from collections import deque
 from typing import Any, Unpack
@@ -84,7 +85,7 @@ from lerobot.policies.utils import (
     populate_queues,
 )
 from .configuration_smolvla import SmolVLAConfig
-from .smolvlm_with_expert import SmolVLMWithExpertModel
+from .smolvlm_with_expert import SmolVLMValueExpert, SmolVLMWithExpertModel
 
 
 def normalize(x, min_val, max_val):
@@ -274,48 +275,97 @@ class SmolVLAPolicy(PreTrainedPolicy):
                 f"'advantage_conditioned' must contain one scalar per sample; got shape "
                 f"{tuple(advantage.shape)} for batch size {batch_size}."
             )
-        return advantage.reshape(batch_size)
+        advantage = advantage.reshape(batch_size)
+        if ((advantage < 0.0) | (advantage > 1.0)).any():
+            raise ValueError("Continuous advantage condition q must lie in [0, 1].")
+        return advantage
 
-    def _prepare_value_inputs(self, batch: dict[str, Tensor]):
-        batch = dict(batch)
+    def _prepare_value_inputs(self, batch: dict[str, Tensor], obs_prefix: str = ""):
+        if obs_prefix:
+            obs_batch = {
+                key[len(obs_prefix) :]: value
+                for key, value in batch.items()
+                if key.startswith(obs_prefix)
+            }
+            if f"{OBS_LANGUAGE_TOKENS}" not in obs_batch:
+                obs_batch[f"{OBS_LANGUAGE_TOKENS}"] = batch[f"{OBS_LANGUAGE_TOKENS}"]
+            if f"{OBS_LANGUAGE_ATTENTION_MASK}" not in obs_batch:
+                obs_batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"] = batch[
+                    f"{OBS_LANGUAGE_ATTENTION_MASK}"
+                ]
+        else:
+            obs_batch = dict(batch)
         if self.config.adapt_to_pi_aloha:
-            batch[OBS_STATE] = self._pi_aloha_decode_state(batch[OBS_STATE].clone())
-        images, img_masks = self.prepare_images(batch)
-        state = self.prepare_state(batch)
-        lang_tokens = batch[f"{OBS_LANGUAGE_TOKENS}"]
-        lang_masks = batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+            obs_batch[OBS_STATE] = self._pi_aloha_decode_state(obs_batch[OBS_STATE].clone())
+        images, img_masks = self.prepare_images(obs_batch)
+        state = self.prepare_state(obs_batch)
+        lang_tokens = obs_batch[f"{OBS_LANGUAGE_TOKENS}"]
+        lang_masks = obs_batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
         return images, img_masks, lang_tokens, lang_masks, state
 
-    def value_logits(self, batch: dict[str, Tensor]) -> Tensor:
-        """Per-sample logits over the discretized value bins."""
+    def value_logits(self, batch: dict[str, Tensor], use_target: bool = False) -> Tensor:
+        """Per-sample logits over the discretized value bins for V(state)."""
         images, img_masks, lang_tokens, lang_masks, state = self._prepare_value_inputs(batch)
-        return self.model.value_logits(images, img_masks, lang_tokens, lang_masks, state)
+        return self.model.value_logits(
+            images, img_masks, lang_tokens, lang_masks, state, use_target=use_target
+        )
+
+    def q_logits(self, batch: dict[str, Tensor]) -> Tensor:
+        """Per-sample logits over the discretized value bins for Q(state, action)."""
+        images, img_masks, lang_tokens, lang_masks, state = self._prepare_value_inputs(batch)
+        actions = self.prepare_action(batch)
+        _, q_logits = self.model.value_and_q_logits(
+            images, img_masks, lang_tokens, lang_masks, state, actions
+        )
+        return q_logits
 
     def value(self, batch: dict[str, Tensor]) -> Tensor:
         """Expected value V(observation) with leading batch dimension."""
         return self.model.expected_value(self.value_logits(batch))
 
+    def q_value(self, batch: dict[str, Tensor]) -> Tensor:
+        """Expected Q(observation, action chunk) with leading batch dimension."""
+        return self.model.expected_value(self.q_logits(batch))
+
     def value_loss(self, batch: dict[str, Tensor], reduction: str = "mean") -> Tensor:
-        """Distributional value loss against ``batch['returns']`` (or ``'value_targets'``)."""
-        targets = batch.get("returns")
-        if targets is None:
-            targets = batch.get("value_targets")
-        if targets is None:
-            raise KeyError("Value loss requires 'returns' or 'value_targets' in the batch.")
-        logits = self.value_logits(batch)
-        targets = targets.to(device=logits.device, dtype=torch.float32).reshape(logits.shape[0])
+        """Distributional TD loss for V(state) and Q(state, action) against next-state V targets."""
+        if "rewards" not in batch or "dones" not in batch:
+            raise KeyError("Value TD loss requires 'rewards' and 'dones' in the batch.")
+        if f"next_{OBS_STATE}" not in batch:
+            raise KeyError(
+                "Value TD loss requires next-state observations under a 'next_' prefix "
+                "(e.g. 'next_observation.state')."
+            )
+        images, img_masks, lang_tokens, lang_masks, state = self._prepare_value_inputs(batch)
+        actions = self.prepare_action(batch)
+        v_logits, q_logits = self.model.value_and_q_logits(
+            images, img_masks, lang_tokens, lang_masks, state, actions
+        )
+        with torch.no_grad():
+            next_inputs = self._prepare_value_inputs(batch, obs_prefix="next_")
+            next_v_logits = self.model.value_logits(*next_inputs, use_target=True)
+            next_v = self.model.expected_value(next_v_logits)
+        rewards = batch["rewards"].to(device=next_v.device, dtype=torch.float32).reshape(-1)
+        dones = batch["dones"].to(device=next_v.device, dtype=torch.float32).reshape(-1)
+        td_target = rewards + self.config.td_discount * (1.0 - dones) * next_v
         target_dist = two_hot_encode(
-            targets,
+            td_target,
             self.config.value_min,
             self.config.value_max,
             self.config.num_value_bins,
         )
-        per_sample = -(target_dist * F.log_softmax(logits.to(torch.float32), dim=-1)).sum(dim=-1)
+        v_loss = -(target_dist * F.log_softmax(v_logits.to(torch.float32), dim=-1)).sum(dim=-1)
+        q_loss = -(target_dist * F.log_softmax(q_logits.to(torch.float32), dim=-1)).sum(dim=-1)
+        per_sample = 0.5 * (v_loss + q_loss)
         if reduction == "none":
             return per_sample
         if reduction == "mean":
             return per_sample.mean()
         raise ValueError(f"Unsupported reduction: {reduction!r}")
+
+    def update_value_target(self) -> None:
+        """EMA update of the target value/Q expert."""
+        self.model.update_value_target()
 
     @torch.no_grad()
     def predict_action_chunk(
@@ -582,9 +632,13 @@ class SmolVLAPolicy(PreTrainedPolicy):
         """Return default PEFT target modules for SmolVLA fine-tuning."""
         common_projections = (
             "state_proj|action_in_proj|action_out_proj|action_time_mlp_in|action_time_mlp_out"
-            "|advantage_proj|value_head\\.(0|2)"
+            "|advantage_proj|value_expert\\.(action_proj|value_head\\.(0|2)|q_head\\.(0|2))"
         )
-        target_modules = rf"(model\.vlm_with_expert\.lm_expert\..*\.(q|v)_proj|model\.({common_projections}))"
+        target_modules = (
+            rf"(model\.vlm_with_expert\.lm_expert\..*\.(q|v)_proj"
+            rf"|model\.value_expert\.lm_value_expert\..*\.(q|v)_proj"
+            rf"|model\.({common_projections}))"
+        )
         return {
             "target_modules": target_modules,
             "modules_to_save": [],
@@ -681,15 +735,23 @@ class VLAFlowMatching(nn.Module):
         )
 
         hidden_size = self.vlm_with_expert.config.text_config.hidden_size
-        # Scalar advantage-conditioning embedding added to the state token. Zero-initialized so the
-        # pretrained policy is unchanged until RL training moves it.
+        # Continuous advantage-conditioning scalar q in [0, 1] added to the state token.
+        # Zero-initialized so the pretrained policy is unchanged until RL training moves it.
         self.advantage_proj = nn.Linear(1, hidden_size, bias=False)
         nn.init.zeros_(self.advantage_proj.weight)
-        self.value_head = nn.Sequential(
-            nn.Linear(hidden_size, hidden_size),
-            nn.SiLU(),
-            nn.Linear(hidden_size, self.config.num_value_bins),
+        self.value_expert = SmolVLMValueExpert(
+            self.vlm_with_expert.config.text_config,
+            num_vlm_layers=self.vlm_with_expert.num_vlm_layers,
+            num_expert_layers=self.config.num_expert_layers,
+            expert_width_multiplier=self.config.expert_width_multiplier,
+            self_attn_every_n_layers=self.config.self_attn_every_n_layers,
+            attention_mode=self.config.attention_mode,
+            max_action_dim=self.config.max_action_dim,
+            num_value_bins=self.config.num_value_bins,
         )
+        self.value_target = copy.deepcopy(self.value_expert)
+        for params in self.value_target.parameters():
+            params.requires_grad = False
 
         self.set_requires_grad()
         self.fake_image_token = self.vlm_with_expert.processor.tokenizer.fake_image_token_id
@@ -925,24 +987,41 @@ class VLAFlowMatching(nn.Module):
         losses = F.mse_loss(u_t, v_t, reduction="none")
         return losses
 
-    def value_logits(self, images, img_masks, lang_tokens, lang_masks, state) -> Tensor:
-        """Predict per-sample logits over the discretized value bins from the VLM prefix."""
-        prefix_embs, prefix_pad_masks, prefix_att_masks, state_index = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state, return_state_index=True
+    def _encode_value_cache(self, images, img_masks, lang_tokens, lang_masks, state):
+        """Run the VLM prefix under no_grad and return its read-only KV cache for value experts."""
+        with torch.no_grad():
+            prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+                images, img_masks, lang_tokens, lang_masks, state=state, advantage=None
+            )
+            att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+            _, past_key_values = self.vlm_with_expert.forward(
+                attention_mask=att_2d_masks,
+                position_ids=position_ids,
+                past_key_values=None,
+                inputs_embeds=[prefix_embs, None],
+                use_cache=True,
+            )
+        return prefix_pad_masks, past_key_values
+
+    def value_logits(
+        self, images, img_masks, lang_tokens, lang_masks, state, use_target: bool = False
+    ) -> Tensor:
+        """Predict per-sample logits over the discretized value bins for V(state)."""
+        prefix_pad_masks, past_key_values = self._encode_value_cache(
+            images, img_masks, lang_tokens, lang_masks, state
         )
-        att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-        (prefix_out, _), _ = self.vlm_with_expert.forward(
-            attention_mask=att_2d_masks,
-            position_ids=position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=False,
+        expert = self.value_target if use_target else self.value_expert
+        v_logits, _ = expert(past_key_values, prefix_pad_masks, actions=None)
+        return v_logits
+
+    def value_and_q_logits(
+        self, images, img_masks, lang_tokens, lang_masks, state, actions
+    ) -> tuple[Tensor, Tensor]:
+        prefix_pad_masks, past_key_values = self._encode_value_cache(
+            images, img_masks, lang_tokens, lang_masks, state
         )
-        # Detach the prefix to keep value-head gradients out of the shared VLM/conditioning path.
-        hidden = prefix_out[:, state_index].detach()
-        head_dtype = self.value_head[0].weight.dtype
-        return self.value_head(hidden.to(dtype=head_dtype))
+        return self.value_expert(past_key_values, prefix_pad_masks, actions=actions)
 
     def expected_value(self, logits: Tensor) -> Tensor:
         """Expected value from a distribution over evenly spaced bins."""
@@ -956,6 +1035,19 @@ class VLAFlowMatching(nn.Module):
         )
         probs = F.softmax(logits.to(torch.float32), dim=-1)
         return (probs * centers).sum(dim=-1)
+
+    def update_value_target(self) -> None:
+        """EMA update of the target value/Q expert."""
+        decay = self.config.value_target_ema_decay
+        with torch.no_grad():
+            for target_param, param in zip(
+                self.value_target.parameters(), self.value_expert.parameters(), strict=True
+            ):
+                target_param.data.mul_(decay).add_(param.data, alpha=1.0 - decay)
+            for target_buffer, buffer in zip(
+                self.value_target.buffers(), self.value_expert.buffers(), strict=True
+            ):
+                target_buffer.copy_(buffer)
 
     def _prefill_prefix(self, images, img_masks, lang_tokens, lang_masks, state, advantage):
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(

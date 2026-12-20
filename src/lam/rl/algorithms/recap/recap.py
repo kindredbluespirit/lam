@@ -42,8 +42,11 @@ class RECAPAlgorithm(LamRLAlgorithm):
             raise KeyError("RECAP batch must contain 'advantages'.")
         weights = awr_weights(advantages, beta=self.config.beta, max_weight=self.config.max_weight)
         conditioned_batch = dict(batch)
-        conditioned = (advantages > self.config.advantage_threshold).to(dtype=advantages.dtype)
-        conditioned_batch["advantage_conditioned"] = conditioned
+        if "advantage_conditioned" in batch:
+            conditioned = torch.as_tensor(batch["advantage_conditioned"])
+        else:
+            conditioned = (advantages > self.config.advantage_threshold).to(dtype=advantages.dtype)
+            conditioned_batch["advantage_conditioned"] = conditioned
         per_sample_loss, info = policy_per_sample_loss(self.policy, conditioned_batch)
         actor_loss = masked_mean(weights.to(per_sample_loss.device) * per_sample_loss)
         loss = actor_loss
@@ -53,9 +56,12 @@ class RECAPAlgorithm(LamRLAlgorithm):
             "recap_conditioned_fraction": float(conditioned.float().mean().detach()),
         }
         returns = batch.get("returns")
-        if returns is not None and self.config.critic_loss_coef > 0:
-            value_loss_fn = getattr(self.policy, "value_loss", None)
-            if self.critic is None and callable(value_loss_fn):
+        value_loss_fn = getattr(self.policy, "value_loss", None)
+        use_policy_value_loss = self.critic is None and callable(value_loss_fn)
+        if self.config.critic_loss_coef > 0 and (
+            returns is not None or (use_policy_value_loss and {"rewards", "dones"} <= batch.keys())
+        ):
+            if use_policy_value_loss:
                 critic_loss = value_loss_fn(batch)
             else:
                 values = critic_values(self.critic, self.policy, conditioned_batch)
@@ -78,6 +84,9 @@ class RECAPAlgorithm(LamRLAlgorithm):
         for batch in batch_iterator:
             loss, metrics = self.compute_loss(batch)
             grad_norm = self._optimize(loss)
+            update_target = getattr(self.policy, "update_value_target", None)
+            if callable(update_target):
+                update_target()
             loss_stats.append(metrics)
             grad_norms.append(grad_norm)
             num_samples += batch_size(batch)

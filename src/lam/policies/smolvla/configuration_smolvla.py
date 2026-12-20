@@ -101,16 +101,18 @@ class SmolVLAConfig(PreTrainedConfig):
     min_period: float = 4e-3  # sensitivity range for the timestep used in sine-cosine positional encoding
     max_period: float = 4.0
 
-    # RL / advantage conditioning (RECAP-style).
+    # RL / continuous advantage conditioning q in [0, 1] (pi1-style; q=0 is BC).
     advantage_conditioning: bool = True
     advantage_condition_dropout: float = 0.1
     use_cfg: bool = False
     cfg_weight: float = 1.5
 
-    # Distributional value head over normalized returns.
+    # Distributional value/Q expert over normalized returns and TD targets.
     num_value_bins: int = 201
     value_min: float = -1.0
     value_max: float = 0.0
+    td_discount: float = 0.99
+    value_target_ema_decay: float = 0.995
 
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
@@ -137,6 +139,10 @@ class SmolVLAConfig(PreTrainedConfig):
             raise ValueError("num_value_bins must be at least 2.")
         if self.value_max <= self.value_min:
             raise ValueError("value_max must be greater than value_min.")
+        if not 0.0 <= self.td_discount <= 1.0:
+            raise ValueError("td_discount must be in [0, 1].")
+        if not 0.0 <= self.value_target_ema_decay < 1.0:
+            raise ValueError("value_target_ema_decay must be in [0, 1).")
 
     def validate_features(self) -> None:
         if self.input_features is None:

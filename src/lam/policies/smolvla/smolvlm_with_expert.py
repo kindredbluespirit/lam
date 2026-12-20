@@ -572,3 +572,215 @@ class SmolVLMWithExpertModel(nn.Module):
         att_output = att_output.reshape(batch_size, -1, num_key_value_heads * num_key_value_groups * head_dim)
 
         return att_output
+
+
+class SmolVLMValueExpert(nn.Module):
+    """independent distributional value/Q expert reading the VLM prefix KV cache.
+
+    Mirrors the action expert's layer structure and cross-attention layout, but owns all of its
+    weights. It exposes two readouts over discretized value bins: V(state) from a leading query
+    token, and Q(state, action chunk) from a trailing query token that attends to the embedded
+    action chunk.
+    """
+
+    def __init__(
+        self,
+        text_config,
+        *,
+        num_vlm_layers: int,
+        num_expert_layers: int = -1,
+        expert_width_multiplier: float = 0.75,
+        self_attn_every_n_layers: int = 2,
+        attention_mode: str = "cross_attn",
+        max_action_dim: int = 32,
+        num_value_bins: int = 201,
+    ):
+        super().__init__()
+        expert_config = copy.deepcopy(text_config)
+        hidden_size = expert_config.hidden_size
+        expert_config.hidden_size = int(hidden_size * expert_width_multiplier)
+        expert_config.intermediate_size = get_intermediate_size(int(hidden_size * expert_width_multiplier))
+        expert_config.num_hidden_layers = num_vlm_layers
+        if num_expert_layers > 0:
+            if num_vlm_layers % num_expert_layers != 0:
+                raise ValueError(
+                    f"Number of VLM layers ({num_vlm_layers}) must be a multiple of "
+                    f"num_expert_layers ({num_expert_layers})."
+                )
+            expert_config.num_hidden_layers = num_expert_layers
+        self.lm_value_expert = AutoModel.from_config(expert_config)
+        self.num_vlm_layers = num_vlm_layers
+        self.num_value_layers = len(self.lm_value_expert.layers)
+        self.self_attn_every_n_layers = self_attn_every_n_layers
+        self.attention_mode = attention_mode
+
+        if "cross" in attention_mode:
+            for layer_idx in range(self.num_value_layers):
+                if self_attn_every_n_layers > 0 and layer_idx % self_attn_every_n_layers == 0:
+                    continue
+                layer = self.lm_value_expert.layers[layer_idx]
+                layer.self_attn.k_proj = nn.Linear(
+                    text_config.num_key_value_heads * text_config.head_dim,
+                    expert_config.num_key_value_heads * expert_config.head_dim,
+                    bias=expert_config.attention_bias,
+                )
+                layer.self_attn.v_proj = nn.Linear(
+                    text_config.num_key_value_heads * text_config.head_dim,
+                    expert_config.num_key_value_heads * expert_config.head_dim,
+                    bias=expert_config.attention_bias,
+                )
+        self.lm_value_expert.embed_tokens = None
+
+        self.value_hidden_size = expert_config.hidden_size
+        self.num_attention_heads = text_config.num_attention_heads
+        self.num_key_value_heads = text_config.num_key_value_heads
+
+        self.v_query = nn.Parameter(torch.randn(1, 1, self.value_hidden_size) * 0.02)
+        self.q_query = nn.Parameter(torch.randn(1, 1, self.value_hidden_size) * 0.02)
+        self.action_proj = nn.Linear(max_action_dim, self.value_hidden_size)
+        self.value_head = nn.Sequential(
+            nn.Linear(self.value_hidden_size, self.value_hidden_size),
+            nn.SiLU(),
+            nn.Linear(self.value_hidden_size, num_value_bins),
+        )
+        self.q_head = nn.Sequential(
+            nn.Linear(self.value_hidden_size, self.value_hidden_size),
+            nn.SiLU(),
+            nn.Linear(self.value_hidden_size, num_value_bins),
+        )
+
+    def _attention_forward(self, attention_mask, batch_size, head_dim, query_states, key_states, value_states):
+        num_att_heads = self.num_attention_heads
+        num_key_value_heads = self.num_key_value_heads
+        num_key_value_groups = num_att_heads // num_key_value_heads
+        sequence_length = key_states.shape[1]
+
+        key_states = key_states[:, :, :, None, :].expand(
+            batch_size, sequence_length, num_key_value_heads, num_key_value_groups, head_dim
+        )
+        key_states = key_states.reshape(
+            batch_size, sequence_length, num_key_value_heads * num_key_value_groups, head_dim
+        )
+        value_states = value_states[:, :, :, None, :].expand(
+            batch_size, sequence_length, num_key_value_heads, num_key_value_groups, head_dim
+        )
+        value_states = value_states.reshape(
+            batch_size, sequence_length, num_key_value_heads * num_key_value_groups, head_dim
+        )
+
+        query_states = query_states.to(dtype=torch.float32).transpose(1, 2)
+        key_states = key_states.to(dtype=torch.float32).transpose(1, 2)
+        att_weights = torch.matmul(query_states, key_states.transpose(2, 3))
+        att_weights *= head_dim**-0.5
+        big_neg = torch.finfo(att_weights.dtype).min
+        masked_att_weights = torch.where(attention_mask[:, None, :, :], att_weights, big_neg)
+        probs = nn.functional.softmax(masked_att_weights, dim=-1)
+        probs = probs.to(dtype=value_states.dtype)
+        att_output = torch.matmul(probs, value_states.permute(0, 2, 1, 3))
+        att_output = att_output.permute(0, 2, 1, 3)
+        att_output = att_output.reshape(batch_size, -1, num_key_value_heads * num_key_value_groups * head_dim)
+        return att_output
+
+    def forward(self, past_key_values, prefix_pad_masks, actions=None):
+        if past_key_values is None:
+            raise ValueError("Value expert requires the VLM prefix KV cache.")
+        device = prefix_pad_masks.device
+        batch_size, prefix_len = prefix_pad_masks.shape
+        module_dtype = self.lm_value_expert.layers[0].input_layernorm.weight.dtype
+
+        query_tokens = [
+            self.v_query.to(device=device, dtype=module_dtype).expand(batch_size, -1, -1),
+        ]
+        if actions is not None:
+            action_emb = self.action_proj(
+                actions.to(device=device, dtype=self.action_proj.weight.dtype)
+            )
+            query_tokens.append(action_emb.to(dtype=module_dtype))
+            query_tokens.append(
+                self.q_query.to(device=device, dtype=module_dtype).expand(batch_size, -1, -1)
+            )
+        hidden_states = torch.cat(query_tokens, dim=1)
+        query_len = hidden_states.shape[1]
+
+        prefix_offsets = prefix_pad_masks.sum(dim=-1)[:, None]
+        query_positions = prefix_offsets + torch.arange(query_len, device=device)[None, :]
+        prefix_attention_mask = prefix_pad_masks[:, None, :].expand(batch_size, query_len, prefix_len)
+        causal_query_mask = torch.tril(
+            torch.ones(query_len, query_len, dtype=torch.bool, device=device)
+        )[None, :, :].expand(batch_size, -1, -1)
+        self_attn_mask = torch.cat([prefix_attention_mask, causal_query_mask], dim=-1)
+
+        multiple_of = self.num_vlm_layers // self.num_value_layers
+        for layer_idx in range(self.num_vlm_layers):
+            if multiple_of > 0 and layer_idx > 0 and layer_idx % multiple_of != 0:
+                continue
+            value_layer_idx = layer_idx // multiple_of if multiple_of > 0 else layer_idx
+            layer = self.lm_value_expert.layers[value_layer_idx]
+            layer_cache = past_key_values.layers[layer_idx]
+            use_self_attn = (
+                "cross" not in self.attention_mode
+                or self.self_attn_every_n_layers <= 0
+                or layer_idx % self.self_attn_every_n_layers == 0
+            )
+
+            normed = layer.input_layernorm(hidden_states)
+            q_input = normed.to(dtype=layer.self_attn.q_proj.weight.dtype)
+            query_states = layer.self_attn.q_proj(q_input).view(
+                batch_size, query_len, -1, layer.self_attn.head_dim
+            )
+            query_states = apply_rope(query_states, query_positions)
+
+            if use_self_attn:
+                key_states = layer.self_attn.k_proj(q_input).view(
+                    batch_size, query_len, -1, layer.self_attn.head_dim
+                )
+                value_states = layer.self_attn.v_proj(q_input).view(
+                    batch_size, query_len, -1, layer.self_attn.head_dim
+                )
+                key_states = apply_rope(key_states, query_positions)
+                prefix_keys = layer_cache.keys.transpose(1, 2).to(dtype=key_states.dtype)
+                prefix_values = layer_cache.values.transpose(1, 2).to(dtype=value_states.dtype)
+                key_states = torch.cat([prefix_keys, key_states], dim=1)
+                value_states = torch.cat([prefix_values, value_states], dim=1)
+                attention_mask = self_attn_mask
+            else:
+                prefix_keys = layer_cache.keys.transpose(1, 2).to(
+                    dtype=layer.self_attn.k_proj.weight.dtype
+                )
+                flat_keys = prefix_keys.reshape(batch_size, prefix_len, -1)
+                key_states = layer.self_attn.k_proj(flat_keys).view(
+                    batch_size, prefix_len, -1, layer.self_attn.head_dim
+                )
+                prefix_values = layer_cache.values.transpose(1, 2).to(
+                    dtype=layer.self_attn.v_proj.weight.dtype
+                )
+                flat_values = prefix_values.reshape(batch_size, prefix_len, -1)
+                value_states = layer.self_attn.v_proj(flat_values).view(
+                    batch_size, prefix_len, -1, layer.self_attn.head_dim
+                )
+                attention_mask = prefix_attention_mask
+
+            att_output = self._attention_forward(
+                attention_mask,
+                batch_size,
+                layer.self_attn.head_dim,
+                query_states,
+                key_states,
+                value_states,
+            )
+            if att_output.dtype != layer.self_attn.o_proj.weight.dtype:
+                att_output = att_output.to(layer.self_attn.o_proj.weight.dtype)
+            out_emb = layer.self_attn.o_proj(att_output)
+            out_emb = out_emb + hidden_states
+            residual = out_emb.clone()
+            out_emb = layer.post_attention_layernorm(out_emb)
+            out_emb = layer.mlp(out_emb)
+            hidden_states = out_emb + residual
+
+        hidden_states = self.lm_value_expert.norm(hidden_states)
+        head_dtype = self.value_head[0].weight.dtype
+        v_logits = self.value_head(hidden_states[:, 0].to(dtype=head_dtype))
+        q_logits = None
+        if actions is not None:
+            q_logits = self.q_head(hidden_states[:, -1].to(dtype=head_dtype))
+        return v_logits, q_logits
