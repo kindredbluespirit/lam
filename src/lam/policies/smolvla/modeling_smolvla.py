@@ -141,6 +141,21 @@ def aloha_gripper_from_angular_inv(value):
     return normalize(value, min_val=0.4, max_val=1.5)
 
 
+def two_hot_encode(values: Tensor, min_val: float, max_val: float, num_bins: int) -> Tensor:
+    """Encode scalar targets as soft two-hot distributions over evenly spaced bins."""
+    values = values.to(dtype=torch.float32)
+    pos = ((values - min_val) / (max_val - min_val)).clamp(0.0, 1.0) * (num_bins - 1)
+    lower = pos.floor().long()
+    upper = (lower + 1).clamp(max=num_bins - 1)
+    frac = (pos - lower.to(pos.dtype)).clamp(0.0, 1.0)
+    targets = torch.zeros(
+        values.shape[0], num_bins, dtype=torch.float32, device=values.device
+    )
+    targets.scatter_add_(1, lower[:, None], (1.0 - frac)[:, None])
+    targets.scatter_add_(1, upper[:, None], frac[:, None])
+    return targets
+
+
 class SmolVLAPolicy(PreTrainedPolicy):
     """Wrapper class around VLAFlowMatching model to train and run inference within LeRobot."""
 
@@ -214,9 +229,17 @@ class SmolVLAPolicy(PreTrainedPolicy):
         state = self.prepare_state(batch)
         lang_tokens = batch[f"{OBS_LANGUAGE_TOKENS}"]
         lang_masks = batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+        advantage = self._prepare_advantage(batch, state.shape[0], state.device)
 
         actions = self.model.sample_actions(
-            images, img_masks, lang_tokens, lang_masks, state, noise=noise, **kwargs
+            images,
+            img_masks,
+            lang_tokens,
+            lang_masks,
+            state,
+            noise=noise,
+            advantage=advantage,
+            **kwargs,
         )
 
         # Unpad actions
@@ -235,6 +258,64 @@ class SmolVLAPolicy(PreTrainedPolicy):
             batch[OBS_STATE] = self._pi_aloha_decode_state(batch[OBS_STATE])
 
         return batch
+
+    def _prepare_advantage(
+        self, batch: dict[str, Tensor], batch_size: int, device: torch.device
+    ) -> Tensor | None:
+        if not self.config.advantage_conditioning:
+            return None
+        advantage = batch.get("advantage_conditioned")
+        if advantage is None:
+            # Demonstrations / default inference are treated as good (positive) behavior.
+            return torch.ones(batch_size, device=device, dtype=torch.float32)
+        advantage = torch.as_tensor(advantage, device=device, dtype=torch.float32)
+        if advantage.numel() != batch_size:
+            raise ValueError(
+                f"'advantage_conditioned' must contain one scalar per sample; got shape "
+                f"{tuple(advantage.shape)} for batch size {batch_size}."
+            )
+        return advantage.reshape(batch_size)
+
+    def _prepare_value_inputs(self, batch: dict[str, Tensor]):
+        batch = dict(batch)
+        if self.config.adapt_to_pi_aloha:
+            batch[OBS_STATE] = self._pi_aloha_decode_state(batch[OBS_STATE].clone())
+        images, img_masks = self.prepare_images(batch)
+        state = self.prepare_state(batch)
+        lang_tokens = batch[f"{OBS_LANGUAGE_TOKENS}"]
+        lang_masks = batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
+        return images, img_masks, lang_tokens, lang_masks, state
+
+    def value_logits(self, batch: dict[str, Tensor]) -> Tensor:
+        """Per-sample logits over the discretized value bins."""
+        images, img_masks, lang_tokens, lang_masks, state = self._prepare_value_inputs(batch)
+        return self.model.value_logits(images, img_masks, lang_tokens, lang_masks, state)
+
+    def value(self, batch: dict[str, Tensor]) -> Tensor:
+        """Expected value V(observation) with leading batch dimension."""
+        return self.model.expected_value(self.value_logits(batch))
+
+    def value_loss(self, batch: dict[str, Tensor], reduction: str = "mean") -> Tensor:
+        """Distributional value loss against ``batch['returns']`` (or ``'value_targets'``)."""
+        targets = batch.get("returns")
+        if targets is None:
+            targets = batch.get("value_targets")
+        if targets is None:
+            raise KeyError("Value loss requires 'returns' or 'value_targets' in the batch.")
+        logits = self.value_logits(batch)
+        targets = targets.to(device=logits.device, dtype=torch.float32).reshape(logits.shape[0])
+        target_dist = two_hot_encode(
+            targets,
+            self.config.value_min,
+            self.config.value_max,
+            self.config.num_value_bins,
+        )
+        per_sample = -(target_dist * F.log_softmax(logits.to(torch.float32), dim=-1)).sum(dim=-1)
+        if reduction == "none":
+            return per_sample
+        if reduction == "mean":
+            return per_sample.mean()
+        raise ValueError(f"Unsupported reduction: {reduction!r}")
 
     @torch.no_grad()
     def predict_action_chunk(
@@ -276,7 +357,7 @@ class SmolVLAPolicy(PreTrainedPolicy):
         self._queues = populate_queues(self._queues, batch, exclude_keys=[ACTION])
 
         if self._check_get_actions_condition():
-            actions = self._get_action_chunk(batch, noise=noise)
+            actions = self._get_action_chunk(batch, noise=noise, **kwargs)
 
             # `self.predict_action_chunk` returns a (batch_size, n_action_steps, action_dim) tensor, but the queue
             # effectively has shape (n_action_steps, batch_size, *), hence the transpose.
@@ -333,8 +414,19 @@ class SmolVLAPolicy(PreTrainedPolicy):
         lang_masks = batch[f"{OBS_LANGUAGE_ATTENTION_MASK}"]
         actions = self.prepare_action(batch)
         actions_is_pad = batch.get("pad.time.action")
+        advantage = self._prepare_advantage(batch, state.shape[0], state.device)
         loss_dict: dict[str, float] = {}
-        losses = self.model.forward(images, img_masks, lang_tokens, lang_masks, state, actions, noise, time)
+        losses = self.model.forward(
+            images,
+            img_masks,
+            lang_tokens,
+            lang_masks,
+            state,
+            actions,
+            noise,
+            time,
+            advantage=advantage,
+        )
         action_feature = self.config.action_feature
         if action_feature is None:
             raise ValueError("SmolVLA requires an action output feature.")
@@ -490,6 +582,7 @@ class SmolVLAPolicy(PreTrainedPolicy):
         """Return default PEFT target modules for SmolVLA fine-tuning."""
         common_projections = (
             "state_proj|action_in_proj|action_out_proj|action_time_mlp_in|action_time_mlp_out"
+            "|advantage_proj|value_head\\.(0|2)"
         )
         target_modules = rf"(model\.vlm_with_expert\.lm_expert\..*\.(q|v)_proj|model\.({common_projections}))"
         return {
@@ -587,6 +680,17 @@ class VLAFlowMatching(nn.Module):
             self.vlm_with_expert.expert_hidden_size, self.vlm_with_expert.expert_hidden_size
         )
 
+        hidden_size = self.vlm_with_expert.config.text_config.hidden_size
+        # Scalar advantage-conditioning embedding added to the state token. Zero-initialized so the
+        # pretrained policy is unchanged until RL training moves it.
+        self.advantage_proj = nn.Linear(1, hidden_size, bias=False)
+        nn.init.zeros_(self.advantage_proj.weight)
+        self.value_head = nn.Sequential(
+            nn.Linear(hidden_size, hidden_size),
+            nn.SiLU(),
+            nn.Linear(hidden_size, self.config.num_value_bins),
+        )
+
         self.set_requires_grad()
         self.fake_image_token = self.vlm_with_expert.processor.tokenizer.fake_image_token_id
         self.global_image_token = self.vlm_with_expert.processor.tokenizer.global_image_token_id
@@ -618,8 +722,15 @@ class VLAFlowMatching(nn.Module):
         return sample_time_beta(bsize, device, alpha=1.5, beta=1.0, scale=0.999, offset=0.001)
 
     def embed_prefix(
-        self, images, img_masks, lang_tokens, lang_masks, state: torch.Tensor = None
-    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state: torch.Tensor = None,
+        advantage: torch.Tensor | None = None,
+        return_state_index: bool = False,
+    ):
         """Embed images with SigLIP and language tokens with embedding layer to prepare
         for SmolVLM transformer processing.
         """
@@ -686,6 +797,11 @@ class VLAFlowMatching(nn.Module):
 
         state_emb = self.state_proj(state)
         state_emb = state_emb[:, None, :] if state_emb.ndim == 2 else state_emb
+        if advantage is not None and self.config.advantage_conditioning:
+            advantage = advantage.reshape(state_emb.shape[0], 1).to(
+                device=state_emb.device, dtype=self.advantage_proj.weight.dtype
+            )
+            state_emb = state_emb + self.advantage_proj(advantage).to(dtype=state_emb.dtype)
         embs.append(state_emb)
         bsize = state_emb.shape[0]
         device = state_emb.device
@@ -697,6 +813,7 @@ class VLAFlowMatching(nn.Module):
         # Set attention masks so that image and language inputs do not attend to state or actions
         att_masks += [1] * (states_seq_len)
         embs = torch.cat(embs, dim=1)
+        state_index = embs.shape[1] - 1
         pad_masks = torch.cat(pad_masks, dim=1)
         att_masks = torch.tensor(att_masks, dtype=torch.bool, device=pad_masks.device)
         att_masks = att_masks[None, :]
@@ -709,6 +826,8 @@ class VLAFlowMatching(nn.Module):
 
         att_masks = att_masks.expand(bsize, -1)
 
+        if return_state_index:
+            return embs, pad_masks, att_masks, state_index
         return embs, pad_masks, att_masks
 
     def embed_suffix(self, noisy_actions, timestep):
@@ -755,7 +874,16 @@ class VLAFlowMatching(nn.Module):
         return embs, pad_masks, att_masks
 
     def forward(
-        self, images, img_masks, lang_tokens, lang_masks, state, actions, noise=None, time=None
+        self,
+        images,
+        img_masks,
+        lang_tokens,
+        lang_masks,
+        state,
+        actions,
+        noise=None,
+        time=None,
+        advantage=None,
     ) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
         if noise is None:
@@ -764,9 +892,17 @@ class VLAFlowMatching(nn.Module):
         if time is None:
             time = self.sample_time(actions.shape[0], actions.device)
 
+        if advantage is not None and self.config.advantage_conditioning:
+            if self.training and self.config.advantage_condition_dropout > 0:
+                keep = (
+                    torch.rand(advantage.shape[0], device=advantage.device)
+                    >= self.config.advantage_condition_dropout
+                ).to(advantage.dtype)
+                advantage = advantage * keep
+
         x_t, u_t, _ = make_flow_matching_inputs(actions, noise, time, convention=FlowConvention.NOISE_AT_ONE)
         prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
+            images, img_masks, lang_tokens, lang_masks, state=state, advantage=advantage
         )
         suffix_embs, suffix_pad_masks, suffix_att_masks = self.embed_suffix(x_t, time)
 
@@ -789,6 +925,53 @@ class VLAFlowMatching(nn.Module):
         losses = F.mse_loss(u_t, v_t, reduction="none")
         return losses
 
+    def value_logits(self, images, img_masks, lang_tokens, lang_masks, state) -> Tensor:
+        """Predict per-sample logits over the discretized value bins from the VLM prefix."""
+        prefix_embs, prefix_pad_masks, prefix_att_masks, state_index = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, state=state, return_state_index=True
+        )
+        att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        (prefix_out, _), _ = self.vlm_with_expert.forward(
+            attention_mask=att_2d_masks,
+            position_ids=position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=False,
+        )
+        # Detach the prefix to keep value-head gradients out of the shared VLM/conditioning path.
+        hidden = prefix_out[:, state_index].detach()
+        head_dtype = self.value_head[0].weight.dtype
+        return self.value_head(hidden.to(dtype=head_dtype))
+
+    def expected_value(self, logits: Tensor) -> Tensor:
+        """Expected value from a distribution over evenly spaced bins."""
+        num_bins = logits.shape[-1]
+        centers = torch.linspace(
+            self.config.value_min,
+            self.config.value_max,
+            num_bins,
+            device=logits.device,
+            dtype=torch.float32,
+        )
+        probs = F.softmax(logits.to(torch.float32), dim=-1)
+        return (probs * centers).sum(dim=-1)
+
+    def _prefill_prefix(self, images, img_masks, lang_tokens, lang_masks, state, advantage):
+        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
+            images, img_masks, lang_tokens, lang_masks, state=state, advantage=advantage
+        )
+        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+        _, past_key_values = self.vlm_with_expert.forward(
+            attention_mask=prefix_att_2d_masks,
+            position_ids=prefix_position_ids,
+            past_key_values=None,
+            inputs_embeds=[prefix_embs, None],
+            use_cache=self.config.use_cache,
+        )
+        return prefix_pad_masks, past_key_values
+
     def sample_actions(
         self,
         images,
@@ -797,6 +980,9 @@ class VLAFlowMatching(nn.Module):
         lang_masks,
         state,
         noise=None,
+        advantage=None,
+        use_cfg=None,
+        cfg_weight=None,
         **kwargs: Unpack[RTCActionSelectKwargs],
     ) -> Tensor:
         """Do a full inference forward and compute the action (batch_size x num_steps x num_motors)"""
@@ -809,28 +995,59 @@ class VLAFlowMatching(nn.Module):
         else:
             noise = noise.to(device=device, dtype=torch.float32)
 
-        prefix_embs, prefix_pad_masks, prefix_att_masks = self.embed_prefix(
-            images, img_masks, lang_tokens, lang_masks, state=state
+        if use_cfg is None:
+            use_cfg = self.config.use_cfg
+        if cfg_weight is None:
+            cfg_weight = self.config.cfg_weight
+        if use_cfg and not self.config.advantage_conditioning:
+            raise ValueError("CFG requires `advantage_conditioning=True`.")
+
+        if self.config.advantage_conditioning and advantage is None:
+            advantage = torch.ones(bsize, device=device, dtype=torch.float32)
+        elif not self.config.advantage_conditioning:
+            advantage = None
+
+        prefix_pad_masks, past_key_values = self._prefill_prefix(
+            images, img_masks, lang_tokens, lang_masks, state, advantage
         )
-        prefix_att_2d_masks = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
-        prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
-        # Compute image and language key value cache
-        _, past_key_values = self.vlm_with_expert.forward(
-            attention_mask=prefix_att_2d_masks,
-            position_ids=prefix_position_ids,
-            past_key_values=None,
-            inputs_embeds=[prefix_embs, None],
-            use_cache=self.config.use_cache,
-        )
+        if use_cfg:
+            neg_prefix_pad_masks, neg_past_key_values = self._prefill_prefix(
+                images,
+                img_masks,
+                lang_tokens,
+                lang_masks,
+                state,
+                torch.zeros_like(advantage),
+            )
+
+            def denoise(x_t, timestep):
+                v_pos = self.denoise_step(
+                    x_t=x_t,
+                    prefix_pad_masks=prefix_pad_masks,
+                    past_key_values=past_key_values,
+                    timestep=timestep,
+                )
+                v_neg = self.denoise_step(
+                    x_t=x_t,
+                    prefix_pad_masks=neg_prefix_pad_masks,
+                    past_key_values=neg_past_key_values,
+                    timestep=timestep,
+                )
+                return v_neg + cfg_weight * (v_pos - v_neg)
+        else:
+
+            def denoise(x_t, timestep):
+                return self.denoise_step(
+                    x_t=x_t,
+                    prefix_pad_masks=prefix_pad_masks,
+                    past_key_values=past_key_values,
+                    timestep=timestep,
+                )
+
         num_steps = self.config.num_steps
 
         return euler_integrate(
-            lambda input_x_t, current_timestep: self.denoise_step(
-                x_t=input_x_t,
-                prefix_pad_masks=prefix_pad_masks,
-                past_key_values=past_key_values,
-                timestep=current_timestep,
-            ),
+            denoise,
             noise,
             num_steps,
             rtc_processor=self.rtc_processor,

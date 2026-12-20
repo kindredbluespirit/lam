@@ -101,6 +101,17 @@ class SmolVLAConfig(PreTrainedConfig):
     min_period: float = 4e-3  # sensitivity range for the timestep used in sine-cosine positional encoding
     max_period: float = 4.0
 
+    # RL / advantage conditioning (RECAP-style).
+    advantage_conditioning: bool = True
+    advantage_condition_dropout: float = 0.1
+    use_cfg: bool = False
+    cfg_weight: float = 1.5
+
+    # Distributional value head over normalized returns.
+    num_value_bins: int = 201
+    value_min: float = -1.0
+    value_max: float = 0.0
+
     # Real-Time Chunking (RTC) configuration
     rtc_config: RTCConfig | None = None
 
@@ -120,6 +131,12 @@ class SmolVLAConfig(PreTrainedConfig):
             raise NotImplementedError(
                 "`use_delta_joint_actions_aloha` is used by smolvla for aloha real models. It is not ported yet in LeRobot."
             )
+        if not 0.0 <= self.advantage_condition_dropout < 1.0:
+            raise ValueError("advantage_condition_dropout must be in [0, 1).")
+        if self.num_value_bins < 2:
+            raise ValueError("num_value_bins must be at least 2.")
+        if self.value_max <= self.value_min:
+            raise ValueError("value_max must be greater than value_min.")
 
     def validate_features(self) -> None:
         if self.input_features is None:

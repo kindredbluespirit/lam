@@ -54,9 +54,18 @@ class RECAPAlgorithm(LamRLAlgorithm):
         }
         returns = batch.get("returns")
         if returns is not None and self.config.critic_loss_coef > 0:
-            values = critic_values(self.critic, self.policy, conditioned_batch)
-            if values is not None:
-                critic_loss = masked_mean((values.to(torch.float32) - returns.to(torch.float32)) ** 2)
+            value_loss_fn = getattr(self.policy, "value_loss", None)
+            if self.critic is None and callable(value_loss_fn):
+                critic_loss = value_loss_fn(batch)
+            else:
+                values = critic_values(self.critic, self.policy, conditioned_batch)
+                if values is None:
+                    critic_loss = None
+                else:
+                    critic_loss = masked_mean(
+                        (values.to(torch.float32) - returns.to(torch.float32)) ** 2
+                    )
+            if critic_loss is not None:
                 loss = loss + self.config.critic_loss_coef * critic_loss
                 metrics["recap_critic_loss"] = float(critic_loss.detach())
         metrics["recap_loss"] = float(loss.detach())
